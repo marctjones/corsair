@@ -1,151 +1,210 @@
 # Corsair Implementation Plan
 
-## Phase 1: Core Daemon (Current)
+## Overview
+
+Corsair is a Tor proxy daemon. It runs Arti in a separate process from Servo/Stylo and speaks a length-prefixed bincode protocol over a Unix socket.
+
+Last code commit is the initial daemon (`69f2d9c`, 2025-11-28). Later commits are docs and issue templates only. There are **no unit tests**.
+
+## Current status
+
+**v0.1.0 core path works in outline:** parse a connect request, open a Tor stream, relay bytes.
+
+Still missing for a daemon Compass can launch and supervise: clap/`--socket`, graceful shutdown, PID file, status/bootstrap IPC, new identity, and matching the socket path Compass expects.
+
+Default socket in code: `/tmp/servo-sockets/corsair.sock`.  
+Compass `TorConfig` default: `/tmp/corsair.sock`.  
+AGENTS.md example: `corsair --socket /tmp/corsair.sock`.  
+Actual CLI: first positional argument, or the default path. There is no `--socket` flag and no `clap` dependency.
+
+## Phase 1: Core Daemon [CURRENT]
 
 ### 1.1 Basic Structure
+
 - [x] Daemon entry point
-- [x] Command-line argument parsing
-- [x] Socket creation and listening
-- [ ] Graceful shutdown handling
+- [x] Socket path from argv or default
+- [x] Socket directory creation, bind, listen
+- [x] Socket mode `0600`
+- [ ] Real CLI (`--socket` as documented) — plan lists clap, crate does not depend on clap
+- [ ] Graceful shutdown handling (process loops on `accept` until killed; socket file is not removed on exit)
 - [ ] PID file management
 
 ### 1.2 IPC Protocol
-- [x] Message format definition
-- [x] Request/Response types
+
+- [x] Message format definition (4-byte big-endian length + bincode)
+- [x] `ConnectRequest` / `ConnectResponse`
 - [x] Bincode serialization
+- [x] Request size cap (1 MiB)
 - [ ] Protocol version negotiation
-- [ ] Message validation
+- [ ] Stronger message validation (host/port checks)
+- [ ] Additional request types (`NewIdentity`, `Status`, bootstrap progress). The handler only understands connect.
 
 ### 1.3 Connection Handling
+
 - [x] Accept incoming connections
 - [x] Parse requests
 - [x] Send responses
+- [x] Spawn a task per connection
 - [ ] Connection timeout handling
 - [ ] Maximum connection limit
 
 ## Phase 2: Tor Integration
 
 ### 2.1 Arti Client Setup
-- [x] Basic Arti initialization
+
+- [x] Basic Arti initialization (`TorClientConfig::default`, `create_bootstrapped`)
 - [ ] Custom configuration loading
 - [ ] Data directory management
-- [ ] Bootstrap progress reporting
+- [ ] Bootstrap progress reporting (logs “bootstrapping”, no percent to the client)
 
 ### 2.2 Connection Management
-- [x] Basic TCP connection through Tor
+
+- [x] Basic TCP connection through Tor (`tor_client.connect((host, port))`)
+- [x] `.onion` possible via Arti `onion-service-client` feature
 - [ ] Connection timeout configuration
 - [ ] Retry logic
 - [ ] Circuit isolation options
 
 ### 2.3 Bidirectional Relay
-- [x] Basic data relay
+
+- [x] Basic data relay (`tokio::io::copy` both directions, `select!` on first finish)
 - [ ] Buffer management
 - [ ] Backpressure handling
-- [ ] Connection cleanup
+- [ ] Connection cleanup after relay (relay ends when either copy finishes; the other side is not explicitly shut down beyond drop)
 
 ## Phase 3: Advanced Features
 
 ### 3.1 New Identity
+
 - [ ] Implement new identity request
 - [ ] Circuit cleanup
 - [ ] Connection migration
 
+Compass already has a stub `TransportManager::new_identity` waiting on this IPC.
+
 ### 3.2 Status Reporting
+
 - [ ] Bootstrap percentage
 - [ ] Circuit count
 - [ ] Bandwidth stats
 - [ ] Version information
 
 ### 3.3 Error Handling
+
+- [x] Failed Tor connects return `ConnectResponse { success: false, error }`
 - [ ] Detailed error codes
 - [ ] Error recovery strategies
-- [ ] Client notification
+- [ ] Client notification beyond the connect response string
 
 ## Phase 4: Production Ready
 
 ### 4.1 Robustness
+
 - [ ] Watchdog timer
 - [ ] Auto-restart on failure
 - [ ] Memory leak detection
 - [ ] Resource limits
 
 ### 4.2 Logging
-- [ ] Structured logging (tracing)
-- [ ] Log levels
+
+- [x] `env_logger` with `RUST_LOG` (README)
+- [ ] Structured logging (`tracing` is listed in the old dependency table; the crate uses `log` + `env_logger`)
+- [ ] Log levels as a CLI flag
 - [ ] Log rotation
-- [ ] Privacy-safe logging
+- [ ] Privacy-safe logging. `ipc.rs` currently logs `Connect request: {host}:{port}`
 
 ### 4.3 Configuration
+
 - [ ] Config file support
 - [ ] Environment variables
 - [ ] Runtime reconfiguration
 
 ## Phase 5: Platform Support
 
+Unix only today (`UnixListener`).
+
 ### 5.1 Windows
+
 - [ ] Named pipe support
 - [ ] Service integration
 - [ ] Platform-specific paths
 
 ### 5.2 macOS
+
 - [ ] Launchd integration
 - [ ] Keychain for credentials
 - [ ] Sandbox profile
 
 ### 5.3 Linux
+
 - [ ] Systemd unit file
 - [ ] AppArmor/SELinux profiles
-- [ ] Filesystem permissions
+- [x] Socket filesystem permissions (`0600`)
 
 ## Phase 6: Security Hardening
 
 ### 6.1 Process Security
+
 - [ ] Drop privileges after bind
 - [ ] Seccomp filtering
 - [ ] Namespace isolation
 
 ### 6.2 Socket Security
+
+- [x] User-only socket mode
 - [ ] Peer credential checking
 - [ ] Connection rate limiting
 - [ ] Authentication (optional)
 
 ### 6.3 Audit
+
 - [ ] Security review
 - [ ] Penetration testing
 - [ ] Code audit
 
 ## Milestones
 
-### v0.1.0 - Basic Daemon
-- Accept connections
-- Forward through Tor
-- Binary IPC protocol
+### v0.1.0 - Basic Daemon [MOSTLY DONE]
 
-### v0.2.0 - Robust Operation
-- Proper error handling
-- Graceful shutdown
-- Status reporting
+- [x] Accept connections
+- [x] Forward through Tor
+- [x] Binary IPC protocol
+- [ ] CLI that matches the docs (`--socket`)
+- [ ] Unit tests for IPC framing
+
+### v0.2.0 - Robust Operation [NEXT]
+
+- [ ] Proper error handling
+- [ ] Graceful shutdown
+- [ ] Status reporting
+- [ ] Align default socket path with Compass
 
 ### v0.3.0 - Feature Complete
-- New identity support
-- Full configuration
-- Production logging
+
+- [ ] New identity support
+- [ ] Full configuration
+- [ ] Production logging without destination hosts
 
 ### v0.4.0 - Cross-Platform
-- Windows support
-- Platform packaging
-- Service integration
+
+- [ ] Windows support
+- [ ] Platform packaging
+- [ ] Service integration
 
 ### v1.0.0 - Stable Release
-- Security hardening
-- Full documentation
-- Performance optimization
+
+- [ ] Security hardening
+- [ ] Full documentation
+- [ ] Performance optimization
 
 ## Technical Debt
 
-1. **Error Types**: Need consolidated error handling
-2. **Tests**: Integration tests require Tor network
-3. **Mocking**: Need mock Tor client for unit tests
+1. **CLI vs docs:** README/code use a positional path; AGENTS.md uses `--socket`; Compass spawns `corsair --socket <path>`
+2. **Default socket path** differs from Compass (`/tmp/servo-sockets/corsair.sock` vs `/tmp/corsair.sock`)
+3. **No tests**
+4. **No mock Tor client**
+5. **IPC is connect-only**, while later Compass/Tor features need new identity and status
+6. **Dependency table** listed `clap` and `tracing`; neither is in `Cargo.toml`
 
 ## Dependencies
 
@@ -154,30 +213,40 @@
 | arti-client | 0.36.x | Tor client |
 | tor-rtcompat | 0.36.x | Runtime compatibility |
 | tokio | 1.x | Async runtime |
-| bincode | 1.x | Serialization |
-| tracing | 0.1.x | Logging |
-| clap | 4.x | CLI parsing |
+| tokio-util | 0.7 | Codec/io helpers |
+| bincode | 1.3 | Serialization |
+| serde | 1.x | IPC types |
+| log / env_logger | 0.4 / 0.11 | Logging |
+| anyhow / thiserror | 1.x | Errors |
 
 ## Open Questions
 
 1. Should we support multiple simultaneous Tor clients?
 2. How to handle bridge configuration securely?
-3. Should we implement a control socket for management?
+3. Should status/new-identity use the same connect socket or a control socket?
+4. Which default socket path should Compass, Rigging’s `TorConnector`, and Corsair share?
+
+Rigging’s `TorConnector` default is already `/tmp/servo-sockets/corsair.sock`, matching Corsair, not Compass.
 
 ## Testing Strategy
 
 ### Unit Tests
+
+None in the repo. Still needed:
+
 - IPC message parsing
-- Configuration validation
-- Error handling
+- Length prefix / oversized request
+- Error response shape
 
 ### Integration Tests
+
 - Full connection flow (requires network)
 - Bootstrap process
-- New identity
+- New identity (after Phase 3)
 
 ### Manual Tests
-- Browser integration
+
+- Browser integration (blocked on Compass binary and matching CLI/socket)
 - Long-running stability
 - Resource usage
 
