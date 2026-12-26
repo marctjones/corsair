@@ -14,26 +14,28 @@ The implementation plan has checkboxes showing exactly where we left off.
 
 ## Project Overview
 
-**Corsair** is an embedded Tor proxy daemon for Servo-based browsers. It provides:
+**Corsair** is the current Tor daemon for Servo-based browsers. It provides:
 - Tor connectivity via Arti (Rust Tor implementation)
 - Binary IPC protocol over Unix Domain Sockets
-- Process isolation from the main browser (avoids Arti/Stylo conflicts)
+- An interim separate process until Arti can be embedded safely in Rigging
 - Lightweight daemon design
 
 ## Why Corsair Exists
 
-Arti (Tor in Rust) and Servo's Stylo (CSS engine) have conflicting trait implementations that cause Rust compiler recursion overflow when compiled together. Corsair solves this by:
-1. Running as a separate process
-2. Communicating via binary IPC over Unix sockets
-3. Providing a simple request/response protocol
+Corsair is a separate process only until Arti can be embedded safely in Rigging. If that embed works, Rigging hosts Arti in-process and this daemon is no longer needed.
 
-**Important**: Do NOT try to embed Arti directly in Servo - it will fail with recursion limit errors.
+Today Corsair:
+1. Runs Arti in its own process
+2. Communicates via binary IPC over Unix sockets
+3. Provides a connect-and-relay protocol
+
+The original split cited an Arti/Stylo trait-recursion overflow when both were compiled in one workspace. That compile claim is the historical reason for isolation. Embedding Arti remains the intended end state once Rigging can host it safely. Keep the daemon and its workspace until that embed is shown. Process isolation is the interim arrangement.
 
 ## Repository Structure
 
 ```
 corsair/
-├── Cargo.toml           # Package manifest (isolated workspace)
+├── Cargo.toml           # Package manifest (separate workspace for the interim daemon)
 ├── src/
 │   ├── main.rs          # Daemon entry point
 │   ├── ipc.rs           # IPC protocol handling
@@ -50,7 +52,7 @@ corsair/
 - **Async Runtime**: Tokio (required by Arti)
 - **Error Handling**: `anyhow` for application errors
 - **Serialization**: `bincode` for IPC messages
-- **Logging**: `tracing` crate (Arti's choice)
+- **Logging**: `log` and `env_logger` (current crate). Older notes named `tracing`.
 
 ### Code Style
 ```rust
@@ -65,84 +67,85 @@ async fn connect_tor(host: &str, port: u16) -> anyhow::Result<TorStream> {
 }
 
 // Good: Proper IPC message handling
-async fn handle_message(msg: IpcMessage) -> IpcResponse {
-    match msg {
-        IpcMessage::Connect { host, port } => {
-            match connect_tor(&host, port).await {
-                Ok(stream) => IpcResponse::Connected,
-                Err(e) => IpcResponse::Error(e.to_string()),
-            }
-        }
-        IpcMessage::NewIdentity => {
-            // Request new Tor circuit
-        }
+async fn handle_message(request: ConnectRequest) -> ConnectResponse {
+    match connect_tor(&request.host, request.port).await {
+        Ok(_stream) => ConnectResponse { success: true, error: None },
+        Err(e) => ConnectResponse { success: false, error: Some(e.to_string()) },
     }
 }
 ```
 
 ### Binary IPC Protocol
 
+The live handler implements connect and relay only.
+
 **Message Format:**
 ```
 ┌──────────────────┬─────────────────────────────┐
 │ Length (4 bytes) │ Bincode-encoded payload     │
-│    (u32 LE)      │                             │
+│ (u32 big-endian) │                             │
 └──────────────────┴─────────────────────────────┘
 ```
 
-**Request Types:**
+**Live types:**
 ```rust
 #[derive(Serialize, Deserialize)]
-pub enum Request {
-    Connect { host: String, port: u16 },
-    NewIdentity,
-    Status,
-    Shutdown,
+pub struct ConnectRequest {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ConnectResponse {
+    pub success: bool,
+    pub error: Option<String>,
 }
 ```
 
-**Response Types:**
-```rust
-#[derive(Serialize, Deserialize)]
-pub enum Response {
-    Connected,
-    Error(String),
-    Status { circuits: u32, bootstrap: u8 },
-    Ok,
-}
-```
+`NewIdentity`, `Status`, and `Shutdown` are unimplemented. After a successful `ConnectResponse`, the same socket relays raw bytes.
 
 ## Key Concepts
 
-### Why NOT SOCKS5?
-- SOCKS5 adds overhead and complexity
-- Binary IPC is faster and simpler
-- Direct control over Tor features (new identity, etc.)
-- Better error reporting
+### Interim protocol
+The current client contract is length-prefixed bincode on a Unix socket. Rigging's `TorConnector` already speaks `ConnectRequest` / `ConnectResponse` with a big-endian length prefix.
 
 ### Process Lifecycle
-1. Browser starts Corsair daemon
-2. Corsair bootstraps Tor network
-3. Browser connects to Corsair socket
-4. Browser sends connection requests
-5. Corsair establishes Tor connections
-6. Data relayed bidirectionally
-7. Browser sends shutdown on exit
+While Corsair remains a process:
+1. Compass or another client starts Corsair
+2. Corsair bootstraps Tor, then binds the socket
+3. The client connects to the Corsair socket
+4. The client sends a `ConnectRequest`
+5. Corsair establishes a Tor connection
+6. Data is relayed bidirectionally
+7. The client kills the process on exit; graceful `Shutdown` IPC is unimplemented
 
-### Socket Path
-Default: `/tmp/corsair.sock`
-Configurable via `--socket` argument
+### Socket Path and CLI
+Default: `/tmp/servo-sockets/corsair.sock`
+
+Actual CLI: first positional argument, or the default path.
+
+```bash
+corsair [/path/to/socket]
+```
+
+There is no `--socket` flag and no `clap` dependency.
+
+Mismatches that are still true:
+- Compass `TorConfig` defaults to `/tmp/corsair.sock` and launches `corsair --socket <path>`
+- Rigging `TorConnector` defaults to `/tmp/servo-sockets/corsair.sock`, matching Corsair
+- Rigging `ComposedConfig` defaults Tor to `/tmp/servo-sockets/tor.sock`
 
 ## Development Tasks
 
 ### Adding a New IPC Command
 
-1. Add variant to `Request` enum in `ipc.rs`
-2. Add variant to `Response` enum
-3. Implement handler in `handle_request()`
-4. Update Rigging's `TorConnector` to use it
-5. Write tests
-6. Update documentation
+1. Extend the live request/response types in `ipc.rs` (today: `ConnectRequest` / `ConnectResponse`)
+2. Implement the handler path
+3. Update Rigging's `TorConnector` to use it
+4. Write tests
+5. Update documentation
+
+Do this only while Corsair is still the Tor process.
 
 ### Modifying Tor Behavior
 
@@ -158,7 +161,7 @@ Configurable via `--socket` argument
 cargo build --release
 
 # Run daemon
-./target/release/corsair --socket /tmp/corsair.sock
+./target/release/corsair /tmp/servo-sockets/corsair.sock
 
 # Run with verbose logging
 RUST_LOG=debug ./target/release/corsair
@@ -181,7 +184,10 @@ async fn init_tor() -> anyhow::Result<TorClient<TokioRuntimeHandle>> {
     let config = TorClientConfig::default();
     let runtime = TokioRuntimeHandle::current();
 
-    TorClient::create_bootstrapped(runtime, config).await
+    TorClient::with_runtime(runtime)
+        .config(config)
+        .create_bootstrapped()
+        .await
 }
 ```
 
@@ -197,11 +203,12 @@ async fn connect(client: &TorClient<impl Runtime>, host: &str, port: u16)
 
 ## Important Notes
 
-1. **Isolated Workspace**: Corsair must remain in its own workspace to avoid Stylo conflicts
+1. **Separate workspace**: Corsair stays in its own workspace until Arti can be embedded safely in Rigging
 2. **Bootstrap Time**: Tor bootstrap takes 10-60 seconds on first run
 3. **Circuit Reuse**: Multiple connections may share circuits for performance
-4. **Memory Usage**: Arti uses ~50-100MB RAM
-5. **No onion services yet**: Client-only for now
+4. **Memory Usage**: Arti uses about 50-100MB RAM
+5. **Client-only onion use**: `.onion` connects may work via Arti's client feature; hosting onion services is out of scope
+6. **Temporary process**: When a safe Rigging embed exists, retire this daemon
 
 ## Error Scenarios
 
@@ -210,7 +217,8 @@ async fn connect(client: &TorClient<impl Runtime>, host: &str, port: u16)
 | Bootstrap timeout | Network issues | Check connectivity, increase timeout |
 | Socket permission denied | Wrong permissions | Check socket file permissions |
 | Address already in use | Daemon already running | Kill existing process |
-| Recursion limit | Compiled with Servo | Must be separate workspace |
+| Compass cannot launch Corsair | Compass passes `--socket` and `/tmp/corsair.sock` | Use Corsair's positional path, or align the two CLIs |
+| Recursion limit | Arti compiled with Servo/Stylo | Keep Corsair isolated until a safe Rigging embed is shown |
 
 ## Testing
 
@@ -231,9 +239,9 @@ cargo test --features integration
 ## Security Considerations
 
 1. Socket has user-only permissions (0600)
-2. Daemon runs with minimal privileges
-3. No sensitive data logged
-4. Tor directory stored in user's home
+2. Daemon runs with the launching user's privileges
+3. `ipc.rs` currently logs destination host and port
+4. Tor data uses Arti's default directory
 
 ## Knowledge Management Strategy
 
@@ -269,5 +277,5 @@ git clone https://github.com/marctjones/corsair.wiki.git
 ## Related Projects
 
 - [Arti](https://gitlab.torproject.org/tpo/core/arti) - Rust Tor implementation
-- [Rigging](https://github.com/marctjones/rigging) - Transport library (uses Corsair)
-- [Compass](https://github.com/marctjones/compass) - Browser (starts Corsair)
+- [Rigging](https://github.com/marctjones/rigging) - Transport library that speaks Corsair today and is the intended host if Arti can be embedded safely
+- [Compass](https://github.com/marctjones/compass) - Browser that starts Corsair

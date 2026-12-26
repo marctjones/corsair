@@ -2,7 +2,9 @@
 
 ## Overview
 
-Corsair is a Tor proxy daemon. It runs Arti in a separate process from Servo/Stylo and speaks a length-prefixed bincode protocol over a Unix socket.
+Corsair is the current Tor daemon. It runs Arti in a separate process and speaks a length-prefixed bincode protocol over a Unix socket.
+
+Corsair is a separate process only until Arti can be embedded safely in Rigging. If that embed works, Rigging hosts Arti in-process and this daemon is no longer needed. The connect-and-relay daemon, CLI, and socket path below are the interim contract.
 
 Last code commit is the initial daemon (`69f2d9c`, 2025-11-28). Later commits are docs and issue templates only. There are **no unit tests**.
 
@@ -14,7 +16,9 @@ Still missing for a daemon Compass can launch and supervise: clap/`--socket`, gr
 
 Default socket in code: `/tmp/servo-sockets/corsair.sock`.  
 Compass `TorConfig` default: `/tmp/corsair.sock`.  
-AGENTS.md example: `corsair --socket /tmp/corsair.sock`.  
+Compass launch: `corsair --socket <path>`.  
+Rigging `TorConnector` default: `/tmp/servo-sockets/corsair.sock` (matches Corsair).  
+Rigging `ComposedConfig` Tor default: `/tmp/servo-sockets/tor.sock`.  
 Actual CLI: first positional argument, or the default path. There is no `--socket` flag and no `clap` dependency.
 
 ## Phase 1: Core Daemon [CURRENT]
@@ -25,7 +29,7 @@ Actual CLI: first positional argument, or the default path. There is no `--socke
 - [x] Socket path from argv or default
 - [x] Socket directory creation, bind, listen
 - [x] Socket mode `0600`
-- [ ] Real CLI (`--socket` as documented) — plan lists clap, crate does not depend on clap
+- [ ] CLI Compass can launch (`--socket`); the crate still has no clap dependency
 - [ ] Graceful shutdown handling (process loops on `accept` until killed; socket file is not removed on exit)
 - [ ] PID file management
 
@@ -169,7 +173,7 @@ Unix only today (`UnixListener`).
 - [x] Accept connections
 - [x] Forward through Tor
 - [x] Binary IPC protocol
-- [ ] CLI that matches the docs (`--socket`)
+- [ ] CLI that Compass can launch (`--socket` as Compass currently spawns)
 - [ ] Unit tests for IPC framing
 
 ### v0.2.0 - Robust Operation [NEXT]
@@ -199,8 +203,8 @@ Unix only today (`UnixListener`).
 
 ## Technical Debt
 
-1. **CLI vs docs:** README/code use a positional path; AGENTS.md uses `--socket`; Compass spawns `corsair --socket <path>`
-2. **Default socket path** differs from Compass (`/tmp/servo-sockets/corsair.sock` vs `/tmp/corsair.sock`)
+1. **CLI:** Corsair takes a positional path; Compass spawns `corsair --socket <path>`
+2. **Default socket path** differs from Compass (`/tmp/servo-sockets/corsair.sock` vs `/tmp/corsair.sock`). Rigging `ComposedConfig` defaults Tor to `/tmp/servo-sockets/tor.sock`.
 3. **No tests**
 4. **No mock Tor client**
 5. **IPC is connect-only**, while later Compass/Tor features need new identity and status
@@ -224,7 +228,8 @@ Unix only today (`UnixListener`).
 1. Should we support multiple simultaneous Tor clients?
 2. How to handle bridge configuration securely?
 3. Should status/new-identity use the same connect socket or a control socket?
-4. Which default socket path should Compass, Rigging’s `TorConnector`, and Corsair share?
+4. Which default socket path should Compass, Rigging’s `TorConnector`, Rigging’s `ComposedConfig`, and Corsair share?
+5. What condition makes it safe to embed Arti in Rigging, and what happens to this Unix-socket protocol if Arti moves in-process?
 
 Rigging’s `TorConnector` default is already `/tmp/servo-sockets/corsair.sock`, matching Corsair, not Compass.
 
